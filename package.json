@@ -63,6 +63,7 @@
     "bench": "tsx bench/index.ts",
     "bench:eventloop": "tsx bench/eventloop-only.ts",
     "bench:sqlite": "tsx bench/sqlite.ts",
+    "bench:runtime": "tsx bench/runtime/compare.ts",
     "docs": "typedoc",
     "docs:watch": "typedoc --watch"
   },

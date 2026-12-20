@@ -5,3 +5,4 @@ docs-site
 test-client/node_modules
 test-client/package-lock.json
 coverage
+bench/.out

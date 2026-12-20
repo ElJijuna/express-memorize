@@ -577,6 +577,14 @@ describe('SQLite storage', () => {
       second.dispose();
     });
 
+    it('dispose() is idempotent', () => {
+      const store = new SqliteMemorizeStore({ directory });
+
+      store.dispose();
+
+      expect(() => store.dispose()).not.toThrow();
+    });
+
     it('rebuilds drifted counters on startup', () => {
       const store = new SqliteMemorizeStore({ directory });
 

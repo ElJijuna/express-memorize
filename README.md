@@ -778,6 +778,78 @@ discarded instead of overwriting newer state.
 - Byte size is an approximation — strings use UTF-8 encoding, objects use `JSON.stringify` length.
 - Async batched inspection/invalidation methods are eventually consistent, not transactional snapshots; other cache operations may interleave between batches.
 
+## Benchmarks
+
+The same bundled suite runs on Node.js, Bun (JIT), and two Bun standalone
+executables: `bun build --compile --bytecode` and `bun build --compile --aot`
+(AOT is experimental). Each group checks correctness before it is timed, so a
+miscompiled or no-op path cannot show up as a speedup.
+
+```bash
+npm run bench:runtime                    # all targets (requires bun)
+npm run bench:runtime -- --targets=node,aot --filter=sqlite --startup-runs=20
+npm run bench:sqlite                     # SQLite store only, on Node.js
+npm run bench                            # full Node.js suite
+```
+
+Measured on macOS arm64 (Apple Silicon) with Node.js 26.3.1 and Bun 1.5.0,
+`BENCH_TIME_MS=400`. Results vary by machine. Run the suite locally before
+drawing conclusions for your own workload.
+
+**Startup and footprint.** Each figure is the median over the `--startup` runs.
+A run imports the library, does one memory and one SQLite set/get, then exits.
+
+| Target | Artifact | Cold start | RSS after startup |
+| --- | --- | --- | --- |
+| node | 0.10 MB | 30.8 ms | 58 MB |
+| bun | 0.10 MB | 18.5 ms | 18 MB |
+| bun --bytecode | 135.0 MB | 15.3 ms | 17 MB |
+| bun --aot | 60.6 MB | 12.5 ms | 16 MB |
+
+**Throughput.** Operations per second, so higher is better. The ratio vs
+Node.js is in parentheses. Bulk rows are runs per second of a one-shot operation
+over 5,000 entries (median of 7). Differences under about 15% are within
+run-to-run noise.
+
+| Group | Task | node | bun | bun --bytecode | bun --aot |
+| --- | --- | --- | --- | --- | --- |
+| serializer | json serialize large | 7.1k | 14.7k (2.06x) | 14.4k (2.02x) | 17.2k (2.41x) |
+| serializer | v8 serialize large | 2.9k | 1.5k (0.52x) | 1.5k (0.51x) | 1.2k (0.40x) |
+| serializer | json deserialize large | 2.4k | 5.5k (2.29x) | 5.4k (2.27x) | 9.2k (3.85x) |
+| serializer | v8 deserialize large | 1.6k | 6.7k (4.30x) | 6.9k (4.41x) | 6.9k (4.45x) |
+| memory | set() small | 1.46M | 2.45M (1.68x) | 2.41M (1.65x) | 2.75M (1.88x) |
+| memory | set() at maxEntries (LRU) | 430.2k | 560.3k (1.30x) | 565.0k (1.31x) | 2.01M (4.66x) |
+| memory | getValue() hit | 2.48M | 5.19M (2.10x) | 4.97M (2.01x) | 6.06M (2.45x) |
+| memory | getValue() miss | 7.72M | 21.34M (2.76x) | 21.26M (2.75x) | 22.36M (2.90x) |
+| memory | remember() hit | 254.3k | 356.5k (1.40x) | 355.1k (1.40x) | 6.75M (26.54x) |
+| memory | remember() hit (awaited) | 208.1k | 352.8k (1.70x) | 321.6k (1.55x) | 5.24M (25.20x) |
+| memory | deleteMatching (5k keys, no match) | 26.3k | 23.3k (0.89x) | 22.3k (0.85x) | 22.4k (0.85x) |
+| sqlite | set() overwrite | 32.3k | 38.1k (1.18x) | 37.5k (1.16x) | 38.4k (1.19x) |
+| sqlite | set() at maxEntries (LRU) | 28.8k | 32.4k (1.13x) | 32.2k (1.12x) | 30.3k (1.06x) |
+| sqlite | set() under maxTotalBytes | 28.0k | 33.2k (1.19x) | 32.2k (1.15x) | 31.4k (1.12x) |
+| sqlite | getValue() hit | 69.5k | 78.2k (1.13x) | 73.2k (1.05x) | 77.7k (1.12x) |
+| sqlite | getValue() miss | 1.05M | 597.1k (0.57x) | 580.5k (0.55x) | 600.8k (0.57x) |
+| sqlite bulk (5k) | clear() | 270.8 | 276.9 (1.02x) | 270.2 (1.00x) | 263.9 (0.97x) |
+| sqlite bulk (5k) | clearAsync() | 72.8 | 42.0 (0.58x) | 42.3 (0.58x) | 40.9 (0.56x) |
+| sqlite bulk (5k) | deleteMatching() | 266.2 | 187.3 (0.70x) | 182.6 (0.69x) | 181.6 (0.68x) |
+| sqlite bulk (5k) | deleteByTag() 10% | 764.5 | 668.5 (0.87x) | 637.3 (0.83x) | 648.9 (0.85x) |
+| async | setAsync() large (yield) | 5.9k | 13.4k (2.29x) | 13.0k (2.21x) | 16.0k (2.73x) |
+| async | setAsync() large (worker) | 747.7 | 2.1k (2.83x) | 2.1k (2.80x) | 1.4k (1.84x) |
+
+What the numbers show:
+
+- **The memory store and JSON** run about 2–3x faster on Bun than on Node.js.
+  Bun AOT is fastest on async-heavy paths: a `remember()` hit is about 25x
+  faster than on Node.js.
+- **SQLite write and hit throughput** is roughly the same on every runtime,
+  because the cost is inside SQLite. On Bun, SQLite misses and `clearAsync()`
+  run at about 0.55x of Node.js.
+- **On Bun, `v8.serialize` is about 9x slower than JSON.** The default
+  `serializer: 'auto'` uses v8, so on Bun consider `serializer: 'json'` if
+  your values are plain JSON (no `Map`, `Set`, `Date` or `undefined`).
+- **Bun standalone executables** start fastest, at the cost of a 60–135 MB
+  binary.
+
 ## License
 
 [MIT](LICENSE)

@@ -157,6 +157,7 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
   private _nextExpiryAt: number | null = null;
   private _nextExpiryKey: string | null = null;
   private _inTransaction = false;
+  private _disposed = false;
   private _pendingEvents: Array<[MemorizeEventType, MemorizeEvent]> = [];
   private _listeners: ListenerMap = {
     [MemorizeEventType.Set]: [],
@@ -917,6 +918,11 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
    * entries are kept on disk. The store must not be used after disposal.
    */
   dispose(): void {
+    if (this._disposed) {
+      return;
+    }
+
+    this._disposed = true;
     this._clearExpiryTimer();
     this._nextExpiryKey = null;
     this._nextExpiryAt = null;
