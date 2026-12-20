@@ -515,5 +515,112 @@ describe('SQLite storage', () => {
         RangeError,
       );
     });
+
+    it('rolls back a failed set() and keeps the previous entry without emitting events', () => {
+      const store = new SqliteMemorizeStore({ directory });
+      const onSet = jest.fn();
+
+      store.set('/a', { body: 'old', statusCode: 200, contentType: 'text/plain' });
+      store.on(MemorizeEventType.Set, onSet);
+
+      expect(() =>
+        store.set('/a', {
+          body: 'new',
+          statusCode: null as unknown as number,
+          contentType: 'text/plain',
+        }),
+      ).toThrow();
+
+      expect(store.get('/a')?.body).toBe('old');
+      expect(store.size()).toBe(1);
+      expect(store.byteSize()).toBe(3);
+      expect(onSet).not.toHaveBeenCalled();
+      store.dispose();
+    });
+
+    it('delivers events after commit so listeners can call back into the store', () => {
+      const store = new SqliteMemorizeStore({ directory, maxEntries: 2 });
+      const seen: string[] = [];
+
+      store.on(MemorizeEventType.Evict, (e) => {
+        seen.push(`evict:${e.key}`);
+        // Reentrant write from a listener must not hit "transaction within a transaction".
+        store.delete('/b');
+      });
+      store.on(MemorizeEventType.Set, (e) => seen.push(`set:${e.key}`));
+      store.on(MemorizeEventType.Delete, (e) => seen.push(`delete:${e.key}`));
+
+      store.set('/a', { body: 'a', statusCode: 200, contentType: 'text/plain' });
+      store.set('/b', { body: 'b', statusCode: 200, contentType: 'text/plain' });
+      store.set('/c', { body: 'c', statusCode: 200, contentType: 'text/plain' });
+
+      expect(seen).toEqual(['set:/a', 'set:/b', 'evict:/a', 'delete:/b', 'set:/c']);
+      expect(Object.keys(store.getAll())).toEqual(['/c']);
+      store.dispose();
+    });
+
+    it('keeps entry and byte counters consistent across instances sharing a file', () => {
+      const first = new SqliteMemorizeStore({ directory });
+      const second = new SqliteMemorizeStore({ directory });
+
+      first.set('/a', { body: 'aaaa', statusCode: 200, contentType: 'text/plain' });
+      second.set('/b', { body: 'bb', statusCode: 200, contentType: 'text/plain' });
+      second.set('/a', { body: 'a', statusCode: 200, contentType: 'text/plain' });
+
+      expect(first.size()).toBe(2);
+      expect(first.byteSize()).toBe(3);
+
+      first.delete('/b');
+
+      expect(second.getStats()).toMatchObject({ entries: 1, byteSize: 1 });
+      first.dispose();
+      second.dispose();
+    });
+
+    it('rebuilds drifted counters on startup', () => {
+      const store = new SqliteMemorizeStore({ directory });
+
+      store.set('/a', { body: 'abc', statusCode: 200, contentType: 'text/plain' });
+      (store as unknown as { _db: { exec(sql: string): void } })._db.exec(
+        'UPDATE cache_stats SET entries = 99, bytes = 99',
+      );
+      store.dispose();
+
+      const reopened = new SqliteMemorizeStore({ directory });
+
+      expect(reopened.getStats()).toMatchObject({ entries: 1, byteSize: 3 });
+      reopened.dispose();
+    });
+
+    it('bulk-deletes by tag and expiry with one event per key and a single Empty event', () => {
+      jest.useFakeTimers();
+
+      const store = new SqliteMemorizeStore({ directory });
+      const deleted: string[] = [];
+      const expired: string[] = [];
+      const onEmpty = jest.fn();
+
+      store.on(MemorizeEventType.Delete, (e) => deleted.push(e.key));
+      store.on(MemorizeEventType.Expire, (e) => expired.push(e.key));
+      store.on(MemorizeEventType.Empty, onEmpty);
+
+      store.set('/t1', { body: 'a', statusCode: 200, contentType: 'x', tags: ['t'] });
+      store.set('/t2', { body: 'a', statusCode: 200, contentType: 'x', tags: ['u', 't'] });
+      store.set('/u', { body: 'a', statusCode: 200, contentType: 'x', tags: ['u'] });
+      store.set('/e1', { body: 'a', statusCode: 200, contentType: 'x' }, 10);
+      store.set('/e2', { body: 'a', statusCode: 200, contentType: 'x' }, 10);
+
+      expect(store.deleteByTag(['t', 'missing'])).toBe(2);
+      expect(deleted).toEqual(['/t1', '/t2']);
+
+      store.delete('/u');
+      jest.advanceTimersByTime(20);
+
+      expect(expired).toEqual(['/e1', '/e2']);
+      expect(onEmpty).toHaveBeenCalledTimes(1);
+      expect(store.getStats()).toMatchObject({ entries: 0, byteSize: 0 });
+      store.dispose();
+      jest.useRealTimers();
+    });
   });
 });

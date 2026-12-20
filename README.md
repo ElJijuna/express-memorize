@@ -584,6 +584,15 @@ The SQLite backend creates `express-memorize.sqlite` inside the configured
 directory. If `directory` is omitted, `database` is used. Cached entries persist
 across process restarts until their TTL expires or they are invalidated.
 
+The database runs in WAL mode with `synchronous = NORMAL`. Commits do not fsync,
+so a power loss (not a process crash) may drop the most recent writes, which is
+an acceptable trade-off for a cache. Each mutation runs in a single
+transaction, and events are emitted after it commits. Entry count and byte size
+are maintained by triggers, so several processes can share the same file and
+still see consistent `maxEntries`/`maxTotalBytes` limits and entry/byte totals
+(on a locked database a call waits synchronously, blocking the event loop, for
+up to 5 s). Events and hit/miss counters stay per instance.
+
 SQLite storage requires Node.js 24 or newer. If configured on an older runtime,
 `express-memorize` logs a warning and falls back to the in-memory store.
 

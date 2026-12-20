@@ -62,6 +62,7 @@
     "prepublishOnly": "npm test && npm run build",
     "bench": "tsx bench/index.ts",
     "bench:eventloop": "tsx bench/eventloop-only.ts",
+    "bench:sqlite": "tsx bench/sqlite.ts",
     "docs": "typedoc",
     "docs:watch": "typedoc --watch"
   },

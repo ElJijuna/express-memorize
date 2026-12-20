@@ -137,6 +137,12 @@ function decodeBody(body: Buffer | Uint8Array | string, bodyEncoding: BodyEncodi
   return loadV8Serializer().deserialize(buffer);
 }
 
+/** SQL predicate matching rows whose JSON `tags` array intersects the JSON array bound to `?`. */
+const TAG_MATCH_SQL =
+  'tags IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(cache_entries.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?)))';
+
+type RemovalReason = MemorizeEventType.Delete | MemorizeEventType.Expire | MemorizeEventType.Evict;
+
 export class SqliteMemorizeStore implements MemorizeStoreLike {
   private readonly _db: SqliteDatabase;
   private readonly _statements = new Map<string, SqliteStatement>();
@@ -150,6 +156,8 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
   private _expiryTimer: ReturnType<typeof timerSetTimeout> | null = null;
   private _nextExpiryAt: number | null = null;
   private _nextExpiryKey: string | null = null;
+  private _inTransaction = false;
+  private _pendingEvents: Array<[MemorizeEventType, MemorizeEvent]> = [];
   private _listeners: ListenerMap = {
     [MemorizeEventType.Set]: [],
     [MemorizeEventType.Delete]: [],
@@ -174,8 +182,13 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
     this._maxTotalBytes = normalizeByteLimit('maxTotalBytes', options.maxTotalBytes);
     this._sizeLimitAction = options.sizeLimitAction ?? 'skip';
 
+    // A cache tolerates losing the last commits on power loss, so WAL with
+    // synchronous=NORMAL (no fsync per commit) is the right durability level.
     this._db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS cache_entries (
         key TEXT PRIMARY KEY,
         body BLOB NOT NULL,
@@ -193,6 +206,7 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
       CREATE INDEX IF NOT EXISTS idx_cache_entries_last_accessed ON cache_entries(last_accessed);
     `);
     this._migrate();
+    this._initStats();
     this._accessCounter = Math.max(Date.now(), this._maxLastAccessed());
     this._scheduleNextExpiry();
   }
@@ -206,6 +220,38 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
         // Column already exists.
       }
     }
+  }
+
+  /**
+   * Keeps entry count and total byte size in a single-row table maintained by
+   * triggers, so limits and stats are O(1) reads instead of full-table
+   * `COUNT(*)` / `SUM(size)` scans. Triggers live in the database file, so the
+   * counters stay correct when several processes share it. The row is rebuilt
+   * on startup to heal any drift (e.g. writes from older library versions).
+   */
+  private _initStats(): void {
+    this._db.exec(`
+      CREATE TABLE IF NOT EXISTS cache_stats (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        entries INTEGER NOT NULL,
+        bytes INTEGER NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS cache_entries_stats_insert AFTER INSERT ON cache_entries BEGIN
+        UPDATE cache_stats SET entries = entries + 1, bytes = bytes + NEW.size WHERE id = 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS cache_entries_stats_delete AFTER DELETE ON cache_entries BEGIN
+        UPDATE cache_stats SET entries = entries - 1, bytes = bytes - OLD.size WHERE id = 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS cache_entries_stats_update AFTER UPDATE OF size ON cache_entries BEGIN
+        UPDATE cache_stats SET bytes = bytes - OLD.size + NEW.size WHERE id = 1;
+      END;
+    `);
+    this._transaction(() => {
+      this._prepare(`
+        INSERT OR REPLACE INTO cache_stats (id, entries, bytes)
+        SELECT 1, COUNT(*), COALESCE(SUM(size), 0) FROM cache_entries
+      `).run();
+    });
   }
 
   on(event: MemorizeEventType.Set, handler: (e: MemorizeSetEvent) => void): () => void;
@@ -251,48 +297,53 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
     }
 
     const { expiresAt } = normalizeTtl(ttl);
-    const removed = this._deleteRow(key);
-
-    if (this._maxEntries && this._countRows() >= this._maxEntries) {
-      this._evictLRU();
-    }
-
-    while (
-      this._maxTotalBytes !== undefined &&
-      this._sumByteSize() + size > this._maxTotalBytes &&
-      this._countRows() > 0
-    ) {
-      this._evictLRU();
-    }
-
     const encoded = encodeBody(entry.body);
+    const tags = entry.tags && entry.tags.length > 0 ? JSON.stringify(entry.tags) : null;
 
-    this._prepare(
-      `
-        INSERT OR REPLACE INTO cache_entries
-          (key, body, body_encoding, status_code, content_type, expires_at, hits, size, last_accessed, stale_at, tags)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `,
-    ).run(
-      key,
-      encoded.body,
-      encoded.bodyEncoding,
-      entry.statusCode,
-      entry.contentType,
-      expiresAt,
-      1,
-      size,
-      this._nextAccessed(),
-      entry.staleAt ?? null,
-      entry.tags && entry.tags.length > 0 ? JSON.stringify(entry.tags) : null,
-    );
+    let removed = false;
 
-    this._emit(MemorizeEventType.Set, {
-      type: MemorizeEventType.Set,
-      key,
-      ...entry,
-      expiresAt,
-      size,
+    this._transaction(() => {
+      removed = this._deleteRow(key);
+
+      if (this._maxEntries && this._countRows() >= this._maxEntries) {
+        this._evictLRU();
+      }
+
+      while (
+        this._maxTotalBytes !== undefined &&
+        this._sumByteSize() + size > this._maxTotalBytes &&
+        this._countRows() > 0
+      ) {
+        this._evictLRU();
+      }
+
+      this._prepare(
+        `
+          INSERT INTO cache_entries
+            (key, body, body_encoding, status_code, content_type, expires_at, hits, size, last_accessed, stale_at, tags)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+      ).run(
+        key,
+        encoded.body,
+        encoded.bodyEncoding,
+        entry.statusCode,
+        entry.contentType,
+        expiresAt,
+        1,
+        size,
+        this._nextAccessed(),
+        entry.staleAt ?? null,
+        tags,
+      );
+
+      this._emit(MemorizeEventType.Set, {
+        type: MemorizeEventType.Set,
+        key,
+        ...entry,
+        expiresAt,
+        size,
+      });
     });
 
     if (removed && key === this._nextExpiryKey) {
@@ -413,29 +464,16 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
   }
 
   delete(key: string): boolean {
-    if (!this._hasRow(key)) {
-      return false;
-    }
-
-    this._evict(key, MemorizeEventType.Delete);
-
-    return true;
+    return this._deleteKeys([key], MemorizeEventType.Delete) > 0;
   }
 
   deleteMatching(pattern: string): number {
     const regex = globToRegex(pattern);
-    const keys = this._keys();
 
-    let count = 0;
-
-    for (const key of keys) {
-      if (regex.test(key)) {
-        this._evict(key, MemorizeEventType.Delete);
-        count++;
-      }
-    }
-
-    return count;
+    return this._deleteKeys(
+      this._keys().filter((key) => regex.test(key)),
+      MemorizeEventType.Delete,
+    );
   }
 
   async deleteMatchingAsync(pattern: string, options?: MemorizeBatchOptions): Promise<number> {
@@ -444,17 +482,13 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
     const keys = this._keys();
 
     let count = 0;
-    let scanned = 0;
 
-    for (const key of keys) {
-      if (regex.test(key) && this._hasRow(key)) {
-        this._evict(key, MemorizeEventType.Delete);
-        count++;
-      }
+    for (let start = 0; start < keys.length; start += batchSize) {
+      const matches = keys.slice(start, start + batchSize).filter((key) => regex.test(key));
 
-      scanned++;
+      count += this._deleteKeys(matches, MemorizeEventType.Delete);
 
-      if (scanned % batchSize === 0) {
+      if (start + batchSize < keys.length) {
         await yieldToEventLoop();
       }
     }
@@ -463,44 +497,28 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
   }
 
   deleteByTag(tag: string | string[]): number {
-    const tags = Array.isArray(tag) ? tag : [tag];
-    const rows = this._prepare('SELECT key, tags FROM cache_entries WHERE tags IS NOT NULL').all();
+    const tags = JSON.stringify(Array.isArray(tag) ? tag : [tag]);
 
-    let count = 0;
-
-    for (const row of rows) {
-      const { key, tags: rawTags } = row as { key: string; tags: string };
-      const entryTags = JSON.parse(rawTags) as string[];
-
-      if (entryTags.some((entryTag) => tags.includes(entryTag))) {
-        this._evict(key, MemorizeEventType.Delete);
-        count++;
-      }
-    }
-
-    return count;
+    return this._transaction(() =>
+      this._deleteWhere(TAG_MATCH_SQL, [tags], MemorizeEventType.Delete),
+    );
   }
 
   async deleteByTagAsync(tag: string | string[], options?: MemorizeBatchOptions): Promise<number> {
-    const tags = Array.isArray(tag) ? tag : [tag];
+    const tags = JSON.stringify(Array.isArray(tag) ? tag : [tag]);
     const batchSize = normalizeBatchSize(options);
-    const rows = this._prepare('SELECT key, tags FROM cache_entries WHERE tags IS NOT NULL').all();
+    const keys = (
+      this._prepare(
+        `SELECT key FROM cache_entries WHERE ${TAG_MATCH_SQL} ORDER BY last_accessed ASC`,
+      ).all(tags) as Array<{ key: string }>
+    ).map((row) => row.key);
 
     let count = 0;
-    let scanned = 0;
 
-    for (const row of rows) {
-      const { key, tags: rawTags } = row as { key: string; tags: string };
-      const entryTags = JSON.parse(rawTags) as string[];
+    for (let start = 0; start < keys.length; start += batchSize) {
+      count += this._deleteKeys(keys.slice(start, start + batchSize), MemorizeEventType.Delete);
 
-      if (entryTags.some((entryTag) => tags.includes(entryTag)) && this._hasRow(key)) {
-        this._evict(key, MemorizeEventType.Delete);
-        count++;
-      }
-
-      scanned++;
-
-      if (scanned % batchSize === 0) {
+      if (start + batchSize < keys.length) {
         await yieldToEventLoop();
       }
     }
@@ -509,9 +527,7 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
   }
 
   clear(): void {
-    for (const key of this._keys()) {
-      this._evict(key, MemorizeEventType.Delete);
-    }
+    this._transaction(() => this._deleteWhere('1', [], MemorizeEventType.Delete));
   }
 
   async clearAsync(options?: MemorizeBatchOptions): Promise<number> {
@@ -526,12 +542,7 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
         break;
       }
 
-      for (const key of keys) {
-        if (this._hasRow(key)) {
-          this._evict(key, MemorizeEventType.Delete);
-          count++;
-        }
-      }
+      count += this._deleteKeys(keys, MemorizeEventType.Delete);
 
       if (this._countRows() > 0) {
         await yieldToEventLoop();
@@ -557,13 +568,14 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
     this._evictExpiredEntries();
 
     const lookups = this._hits + this._misses;
+    const { entries, bytes } = this._readStats();
 
     return {
-      entries: this._countRows(),
+      entries,
       maxEntries: this._maxEntries ?? null,
       maxValueBytes: this._maxValueBytes ?? null,
       maxTotalBytes: this._maxTotalBytes ?? null,
-      byteSize: this._sumByteSize(),
+      byteSize: bytes,
       hits: this._hits,
       misses: this._misses,
       hitRatio: lookups === 0 ? null : this._hits / lookups,
@@ -583,6 +595,7 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
   }
 
   private _getActiveEntry(key: string, touch: boolean): CacheEntry | null {
+    // Read first so misses stay a pure read and never take the write lock.
     const row = this._getRow(key);
 
     if (!row) {
@@ -599,14 +612,51 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
 
     if (touch) {
       entry.hits++;
-      this._prepare('UPDATE cache_entries SET hits = ?, last_accessed = ? WHERE key = ?').run(
-        entry.hits,
-        this._nextAccessed(),
-        key,
-      );
+      this._prepare(
+        'UPDATE cache_entries SET hits = hits + 1, last_accessed = ? WHERE key = ?',
+      ).run(this._nextAccessed(), key);
     }
 
     return entry;
+  }
+
+  /**
+   * Runs `fn` inside a single `BEGIN IMMEDIATE … COMMIT`. Events emitted inside
+   * are queued and delivered only after the commit, so listeners never observe
+   * a half-applied mutation and may safely call back into the store. On error
+   * the transaction is rolled back and queued events are discarded.
+   * Nested calls join the outer transaction.
+   */
+  private _transaction<T>(fn: () => T): T {
+    if (this._inTransaction) {
+      return fn();
+    }
+
+    this._db.exec('BEGIN IMMEDIATE');
+    this._inTransaction = true;
+
+    let result: T;
+
+    try {
+      result = fn();
+      this._db.exec('COMMIT');
+    } catch (error) {
+      this._pendingEvents = [];
+
+      try {
+        this._db.exec('ROLLBACK');
+      } catch {
+        // The transaction may already have been rolled back by SQLite.
+      }
+
+      throw error;
+    } finally {
+      this._inTransaction = false;
+    }
+
+    this._flushEvents();
+
+    return result;
   }
 
   private _prepare(sql: string): SqliteStatement {
@@ -625,10 +675,6 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
       (this._prepare('SELECT * FROM cache_entries WHERE key = ?').get(key) as StoredRow | null) ??
       null
     );
-  }
-
-  private _hasRow(key: string): boolean {
-    return this._prepare('SELECT 1 FROM cache_entries WHERE key = ?').get(key) !== undefined;
   }
 
   private _rowToEntry(row: StoredRow): CacheEntry {
@@ -654,20 +700,20 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
     return rows.map((row) => (row as { key: string }).key);
   }
 
-  private _countRows(): number {
-    const row = this._prepare('SELECT COUNT(*) AS count FROM cache_entries').get() as {
-      count: number;
-    };
+  private _readStats(): { entries: number; bytes: number } {
+    return (
+      (this._prepare('SELECT entries, bytes FROM cache_stats WHERE id = 1').get() as
+        | { entries: number; bytes: number }
+        | undefined) ?? { entries: 0, bytes: 0 }
+    );
+  }
 
-    return row.count;
+  private _countRows(): number {
+    return this._readStats().entries;
   }
 
   private _sumByteSize(): number {
-    const row = this._prepare('SELECT COALESCE(SUM(size), 0) AS size FROM cache_entries').get() as {
-      size: number;
-    };
-
-    return row.size;
+    return this._readStats().bytes;
   }
 
   private _maxLastAccessed(): number {
@@ -701,32 +747,86 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
   }
 
   private _evictLRU(): void {
-    const [key] = this._keys(1);
+    const row = this._prepare(`
+      DELETE FROM cache_entries
+      WHERE key = (SELECT key FROM cache_entries ORDER BY last_accessed ASC LIMIT 1)
+      RETURNING key
+    `).get() as { key: string } | undefined;
 
-    if (key !== undefined) {
-      this._evict(key, MemorizeEventType.Evict);
+    if (row) {
+      this._afterRemoval([row.key], MemorizeEventType.Evict);
     }
   }
 
-  private _evict(
-    key: string,
-    reason: MemorizeEventType.Delete | MemorizeEventType.Expire | MemorizeEventType.Evict,
-  ): void {
-    const removed = this._deleteRow(key);
+  private _evict(key: string, reason: RemovalReason): void {
+    this._deleteKeys([key], reason);
+  }
 
-    if (!removed) {
-      return;
+  /** Deletes the given keys in one transaction and emits `reason` for each removed key. */
+  private _deleteKeys(keys: string[], reason: RemovalReason): number {
+    if (keys.length === 0) {
+      return 0;
     }
 
-    this._emit(reason, { type: reason, key });
+    return this._transaction(() => {
+      const statement = this._prepare('DELETE FROM cache_entries WHERE key = ? RETURNING key');
+      const removed: string[] = [];
+
+      for (const key of keys) {
+        const row = statement.get(key) as { key: string } | undefined;
+
+        if (row) {
+          removed.push(row.key);
+        }
+      }
+
+      return this._afterRemoval(removed, reason);
+    });
+  }
+
+  /**
+   * Deletes every row matching `where` with one statement and emits `reason`
+   * for each removed key, in LRU order. Must run inside {@link _transaction}
+   * so the key snapshot and the delete see the same rows.
+   */
+  private _deleteWhere(where: string, params: unknown[], reason: RemovalReason): number {
+    const keys = (
+      this._prepare(`SELECT key FROM cache_entries WHERE ${where} ORDER BY last_accessed ASC`).all(
+        ...params,
+      ) as Array<{ key: string }>
+    ).map((row) => row.key);
+
+    if (keys.length === 0) {
+      return 0;
+    }
+
+    this._prepare(`DELETE FROM cache_entries WHERE ${where}`).run(...params);
+
+    return this._afterRemoval(keys, reason);
+  }
+
+  /** Emits removal events, the `Empty` event, and reschedules expiry when needed. */
+  private _afterRemoval(keys: string[], reason: RemovalReason): number {
+    if (keys.length === 0) {
+      return 0;
+    }
+
+    let reschedule = false;
+
+    for (const key of keys) {
+      this._emit(reason, { type: reason, key });
+      reschedule = reschedule || key === this._nextExpiryKey;
+    }
 
     if (this._countRows() === 0) {
       this._emit(MemorizeEventType.Empty, { type: MemorizeEventType.Empty });
     }
 
-    if (key === this._nextExpiryKey) {
+    if (reschedule) {
       this._scheduleNextExpiry();
     }
+
+    return keys.length;
   }
 
   private _scheduleNextExpiry(): void {
@@ -787,35 +887,28 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
   }
 
   private _evictExpiredEntries(): void {
-    const rows = this._prepare(
-      'SELECT key FROM cache_entries WHERE expires_at IS NOT NULL AND expires_at <= ?',
-    ).all(Date.now());
+    const now = Date.now();
+    const hasExpired =
+      this._prepare(
+        'SELECT 1 FROM cache_entries WHERE expires_at IS NOT NULL AND expires_at <= ? LIMIT 1',
+      ).get(now) !== undefined;
 
-    let expired = false;
-
-    for (const row of rows) {
-      expired = this._evictExpiredEntry((row as { key: string }).key) || expired;
+    if (!hasExpired) {
+      return;
     }
 
-    if (expired) {
-      this._scheduleNextExpiry();
-    }
+    this._transaction(() =>
+      this._deleteWhere(
+        'expires_at IS NOT NULL AND expires_at <= ?',
+        [now],
+        MemorizeEventType.Expire,
+      ),
+    );
+    this._scheduleNextExpiry();
   }
 
   private _evictExpiredEntry(key: string): boolean {
-    const removed = this._deleteRow(key);
-
-    if (!removed) {
-      return false;
-    }
-
-    this._emit(MemorizeEventType.Expire, { type: MemorizeEventType.Expire, key });
-
-    if (this._countRows() === 0) {
-      this._emit(MemorizeEventType.Empty, { type: MemorizeEventType.Empty });
-    }
-
-    return true;
+    return this._deleteKeys([key], MemorizeEventType.Expire) > 0;
   }
 
   /**
@@ -828,6 +921,7 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
     this._nextExpiryKey = null;
     this._nextExpiryAt = null;
     this._statements.clear();
+    this._pendingEvents = [];
     this._listeners = {
       [MemorizeEventType.Set]: [],
       [MemorizeEventType.Delete]: [],
@@ -839,6 +933,26 @@ export class SqliteMemorizeStore implements MemorizeStoreLike {
   }
 
   private _emit(event: MemorizeEventType, payload: MemorizeEvent): void {
+    if (this._inTransaction) {
+      this._pendingEvents.push([event, payload]);
+
+      return;
+    }
+
+    this._dispatch(event, payload);
+  }
+
+  private _flushEvents(): void {
+    const pending = this._pendingEvents;
+
+    this._pendingEvents = [];
+
+    for (const [event, payload] of pending) {
+      this._dispatch(event, payload);
+    }
+  }
+
+  private _dispatch(event: MemorizeEventType, payload: MemorizeEvent): void {
     for (const handler of this._listeners[event] as Array<(e: MemorizeEvent) => void>) {
       try {
         handler(payload);
