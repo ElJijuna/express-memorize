@@ -1,3 +1,11 @@
+# [2.13.0](https://github.com/ElJijuna/express-memorize/compare/v2.12.0...v2.13.0) (2026-12-21)
+
+
+### Features
+
+* add runtime benchmarking suite and update related configurations; includes SQLite storage disposal tests ([5786f21](https://github.com/ElJijuna/express-memorize/commit/5786f21ad42a70100c367173ad7f94b2356daa2a))
+* add SQLite benchmarking and enhance storage event handling; includes tests for rollback and event delivery ([fc50123](https://github.com/ElJijuna/express-memorize/commit/fc50123198e72119c938588de977c0323feecf00))
+
 # [2.11.0](https://github.com/ElJijuna/express-memorize/compare/v2.10.0...v2.11.0) (2026-09-06)
 
 
